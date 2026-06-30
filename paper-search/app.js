@@ -1,639 +1,490 @@
 /**
- * 论文查询器 - 基于 Dify Knowledge API v1
- * API 文档参考: https://api.dify.ai/v1
+ * PaperFinder — 智能论文检索
+ * 基于 DeepSeek Chat API (OpenAI 兼容)
  */
 
-// ===== 状态管理 =====
+// ========== State ==========
 const state = {
-  apiBase: 'https://api.dify.ai/v1',
+  apiBase: 'https://api.deepseek.com/v1',
   apiKey: '',
+  model: 'deepseek-chat',
   connected: false,
-  datasets: [],
-  activeDatasetId: null,
-  activeDataset: null,
-  documents: [],
+  resultCount: 5,
   searchResults: [],
   currentPage: 1,
   pageSize: 10,
   totalResults: 0,
   lastQuery: '',
-  isLoading: false,
-  topK: 5,
-  scoreThreshold: 0,
-  scoreThresholdEnabled: false
+  isLoading: false
 };
 
-// ===== DOM 引用 =====
-const $ = (sel) => document.querySelector(sel);
-const $$ = (sel) => document.querySelectorAll(sel);
+// ========== DOM refs ==========
+const $ = (s) => document.querySelector(s);
 
-const dom = {
+const D = {
+  drawer: $('#drawer'),
+  drawerOverlay: $('#drawerOverlay'),
+  btnCloseDrawer: $('#btnCloseDrawer'),
   apiBase: $('#apiBase'),
   apiKey: $('#apiKey'),
+  toggleKey: $('#toggleKey'),
+  modelSelect: $('#modelSelect'),
+  resultCount: $('#resultCount'),
+  resultCountValue: $('#resultCountValue'),
+  domainCheckboxes: $('#domainCheckboxes'),
   btnConnect: $('#btnConnect'),
   connectStatus: $('#connectStatus'),
-  toggleKey: $('#toggleKey'),
-  datasetSection: $('#datasetSection'),
-  datasetList: $('#datasetList'),
-  datasetInfo: $('#datasetInfo'),
-  retrievalSection: $('#retrievalSection'),
-  topK: $('#topK'),
-  topKValue: $('#topKValue'),
-  scoreThreshold: $('#scoreThreshold'),
-  scoreThresholdValue: $('#scoreThresholdValue'),
-  scoreThresholdEnabled: $('#scoreThresholdEnabled'),
+  connDot: $('#connDot'),
+  connLabel: $('#connLabel'),
+  btnSettings: $('#btnSettings'),
   searchInput: $('#searchInput'),
   btnSearch: $('#btnSearch'),
-  btnClear: $('#btnClear'),
   searchSuggestions: $('#searchSuggestions'),
-  loadingOverlay: $('#loadingOverlay'),
-  resultsHeader: $('#resultsHeader'),
-  resultsCount: $('#resultsCount'),
+  resultsArea: $('#resultsArea'),
+  resultsToolbar: $('#resultsToolbar'),
+  resultsStats: $('#resultsStats'),
+  btnClear: $('#btnClear'),
   sortBy: $('#sortBy'),
   resultsList: $('#resultsList'),
+  loadingOverlay: $('#loadingOverlay'),
+  loadingText: $('#loadingText'),
   emptyState: $('#emptyState'),
+  noResults: $('#noResults'),
   pagination: $('#pagination'),
   modalOverlay: $('#modalOverlay'),
-  modal: $('#modal'),
+  modalBadge: $('#modalBadge'),
   modalTitle: $('#modalTitle'),
   modalBody: $('#modalBody'),
-  btnCloseModal: $('#btnCloseModal'),
-  sidebar: $('#sidebar'),
-  mainContent: $('.main-content'),
-  btnToggleSidebar: $('#btnToggleSidebar')
+  btnCloseModal: $('#btnCloseModal')
 };
 
-// ===== API 请求封装 =====
-async function apiRequest(endpoint, options = {}) {
-  const url = `${state.apiBase}${endpoint}`;
+// ========== API ==========
+async function callDeepSeek(systemPrompt, userMessage) {
+  const url = `${state.apiBase}/chat/completions`;
   const headers = {
     'Authorization': `Bearer ${state.apiKey}`,
-    'Content-Type': 'application/json',
-    ...options.headers
+    'Content-Type': 'application/json'
   };
-
-  try {
-    const response = await fetch(url, {
-      ...options,
-      headers
-    });
-
-    if (!response.ok) {
-      const error = await response.json().catch(() => ({ message: response.statusText }));
-      throw new Error(error.message || `HTTP ${response.status}`);
-    }
-
-    return await response.json();
-  } catch (err) {
-    if (err.name === 'TypeError' && err.message.includes('fetch')) {
-      throw new Error('网络连接失败，请检查 API 基础 URL 是否正确');
-    }
-    throw err;
-  }
-}
-
-// ===== 知识库 API =====
-
-// 获取知识库列表
-async function fetchDatasets(page = 1, limit = 50) {
-  return apiRequest(`/datasets?page=${page}&limit=${limit}`);
-}
-
-// 获取知识库文档列表
-async function fetchDocuments(datasetId, page = 1, limit = 50, keyword = '') {
-  let url = `/datasets/${datasetId}/documents?page=${page}&limit=${limit}`;
-  if (keyword) url += `&keyword=${encodeURIComponent(keyword)}`;
-  return apiRequest(url);
-}
-
-// 检索知识库分段
-async function retrieveSegments(datasetId, query) {
   const body = {
-    query: query.substring(0, 250)
+    model: state.model,
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userMessage }
+    ],
+    temperature: 0.3,
+    max_tokens: 4096,
+    stream: false
   };
-
-  const retrievalModel = {
-    search_method: 'semantic_search',
-    reranking_enable: false,
-    top_k: state.topK,
-    score_threshold_enabled: state.scoreThresholdEnabled,
-    score_threshold: state.scoreThresholdEnabled ? state.scoreThreshold / 100 : null
-  };
-
-  body.retrieval_model = retrievalModel;
-
-  return apiRequest(`/datasets/${datasetId}/retrieve`, {
-    method: 'POST',
-    body: JSON.stringify(body)
-  });
-}
-
-// 获取知识库详情
-async function fetchDatasetDetail(datasetId) {
-  // 通过列表查找
-  const ds = state.datasets.find(d => d.id === datasetId);
-  return ds || null;
-}
-
-// ===== 连接管理 =====
-async function connectToDify() {
-  const baseUrl = dom.apiBase.value.trim();
-  const apiKey = dom.apiKey.value.trim();
-
-  if (!baseUrl || !apiKey) {
-    showStatus('请填写 API 基础 URL 和 API Key', 'error');
-    return;
-  }
-
-  state.apiBase = baseUrl.replace(/\/+$/, '');
-  state.apiKey = apiKey;
-
-  showStatus('正在连接...', 'loading');
-  dom.btnConnect.disabled = true;
-
   try {
-    const result = await fetchDatasets();
-    state.datasets = result.data || [];
-    state.connected = true;
+    const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: { message: res.statusText } }));
+      throw new Error(err.error?.message || `HTTP ${res.status}`);
+    }
+    return await res.json();
+  } catch (e) {
+    if (e.name === 'TypeError' && e.message.includes('fetch'))
+      throw new Error('网络连接失败，请检查 API URL');
+    throw e;
+  }
+}
 
-    showStatus(`✅ 连接成功！找到 ${state.datasets.length} 个知识库`, 'success');
-    dom.btnConnect.textContent = '🔄 刷新知识库';
-    dom.btnConnect.disabled = false;
+function buildSystemPrompt() {
+  const checks = D.domainCheckboxes.querySelectorAll('input:checked');
+  const domains = Array.from(checks).map(c => {
+    const map = { cs:'计算机科学', ai:'人工智能', math:'数学', physics:'物理学', bio:'生物学', econ:'经济学' };
+    return map[c.value] || c.value;
+  });
+  const count = state.resultCount;
 
-    renderDatasets();
-    dom.datasetSection.style.display = 'block';
-  } catch (err) {
-    state.connected = false;
-    showStatus(`❌ 连接失败: ${err.message}`, 'error');
-    dom.btnConnect.disabled = false;
+  return `你是一个专业的学术论文检索助手。你的任务是帮用户查找学术论文。
+
+重要：你的回答必须是纯 JSON 格式，不要包含任何 Markdown、代码块标记或其他文本。
+
+当用户提出查询时，请检索并返回 ${count} 篇最相关的论文。优先检索以下领域：${domains.join('、')}。
+
+请严格按以下 JSON 格式输出：
+{
+  "papers": [
+    {
+      "title": "论文标题（英文）",
+      "title_cn": "中文译名",
+      "authors": ["作者1", "作者2"],
+      "year": 2024,
+      "journal": "期刊/会议名称",
+      "doi": "DOI号（如10.xxx/xxx）",
+      "abstract": "论文摘要，约150-300字",
+      "keywords": ["关键词1", "关键词2"],
+      "citations": 引用次数（整数）,
+      "url": "论文链接（如有）"
+    }
+  ]
+}
+
+注意事项：
+1. 只返回真实存在的论文，不要编造
+2. 优先返回知名期刊和顶会论文
+3. 摘要使用中文总结核心贡献
+4. 如果没有找到相关论文，返回 {"papers": []}`;
+}
+
+function parseSearchResult(data) {
+  if (!data || !data.choices || !data.choices.length) return [];
+  const content = data.choices[0]?.message?.content || '';
+  try {
+    // 尝试直接解析 JSON
+    let json = JSON.parse(content);
+    return json.papers || [];
+  } catch {
+    // 尝试提取 JSON 块（可能被 markdown 包裹）
+    const match = content.match(/```(?:json)?\s*([\s\S]*?)```/) || content.match(/\{[\s\S]*\}/);
+    if (match) {
+      try {
+        const json = JSON.parse(match[1] || match[0]);
+        return json.papers || [];
+      } catch { /* fall through */ }
+    }
+    return [];
+  }
+}
+
+// ========== Drawer ==========
+function openDrawer() {
+  D.drawer.classList.add('open');
+  D.drawerOverlay.classList.add('open');
+  document.body.style.overflow = 'hidden';
+}
+function closeDrawer() {
+  D.drawer.classList.remove('open');
+  D.drawerOverlay.classList.remove('open');
+  document.body.style.overflow = '';
+}
+
+D.btnSettings.addEventListener('click', openDrawer);
+D.btnCloseDrawer.addEventListener('click', closeDrawer);
+D.drawerOverlay.addEventListener('click', closeDrawer);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && D.drawer.classList.contains('open')) closeDrawer();
+});
+
+// ========== Connection ==========
+function setConnectionStatus(type) {
+  D.connDot.className = 'connection-dot';
+  if (type === 'connected') {
+    D.connDot.classList.add('connected');
+    D.connLabel.textContent = '已连接';
+  } else if (type === 'error') {
+    D.connDot.classList.add('error');
+    D.connLabel.textContent = '连接失败';
+  } else {
+    D.connLabel.textContent = '未连接';
   }
 }
 
 function showStatus(msg, type) {
-  dom.connectStatus.textContent = msg;
-  dom.connectStatus.className = `status-msg ${type}`;
+  D.connectStatus.textContent = msg;
+  D.connectStatus.className = `conn-msg ${type}`;
 }
 
-// ===== 知识库列表渲染 =====
-function renderDatasets() {
-  dom.datasetList.innerHTML = '';
+async function testConnection() {
+  const baseUrl = D.apiBase.value.trim();
+  const apiKey = D.apiKey.value.trim();
+  if (!apiKey) { showStatus('请输入 API Key', 'error'); return; }
+  state.apiBase = baseUrl.replace(/\/+$/, '');
+  state.apiKey = apiKey;
+  state.model = D.modelSelect.value;
+  state.resultCount = parseInt(D.resultCount.value);
 
-  if (state.datasets.length === 0) {
-    dom.datasetList.innerHTML = '<p style="font-size:0.8rem;color:rgba(255,255,255,0.4);text-align:center;padding:12px;">暂无知识库</p>';
-    return;
+  showStatus('连接中...', 'loading');
+  D.btnConnect.disabled = true;
+
+  try {
+    // 发送一个简单请求测试连接
+    const result = await callDeepSeek('请用JSON格式回复：{"status":"ok"}', '你好');
+    state.connected = true;
+    setConnectionStatus('connected');
+    showStatus(`已连接 — 模型: ${state.model}`, 'success');
+    D.btnSearch.disabled = false;
+    D.searchInput.disabled = false;
+    D.searchInput.placeholder = '输入论文关键词、标题或作者...';
+  } catch (e) {
+    state.connected = false;
+    setConnectionStatus('error');
+    showStatus(`连接失败: ${e.message}`, 'error');
+    D.btnSearch.disabled = true;
+    D.searchInput.disabled = true;
+  } finally {
+    D.btnConnect.disabled = false;
   }
-
-  state.datasets.forEach(ds => {
-    const item = document.createElement('div');
-    item.className = `dataset-item${state.activeDatasetId === ds.id ? ' active' : ''}`;
-    item.innerHTML = `
-      <div class="name">${escapeHtml(ds.name)}</div>
-      <div class="meta">📄 ${ds.document_count || 0} 篇文档 · 🔤 ${formatNumber(ds.word_count || 0)} 词</div>
-    `;
-    item.addEventListener('click', () => selectDataset(ds));
-    dom.datasetList.appendChild(item);
-  });
-
-  dom.datasetInfo.textContent = `共 ${state.datasets.length} 个知识库`;
 }
 
-function selectDataset(ds) {
-  state.activeDatasetId = ds.id;
-  state.activeDataset = ds;
-  state.searchResults = [];
-  state.currentPage = 1;
+D.btnConnect.addEventListener('click', testConnection);
+D.apiKey.addEventListener('keydown', (e) => { if (e.key === 'Enter') testConnection(); });
 
-  renderDatasets();
-  dom.retrievalSection.style.display = 'block';
-  dom.searchInput.disabled = false;
-  dom.btnSearch.disabled = false;
-  dom.btnClear.disabled = false;
-  dom.searchSuggestions.style.display = 'flex';
-
-  // 显示知识库信息
-  dom.datasetInfo.innerHTML = `
-    <strong>${escapeHtml(ds.name)}</strong> · 
-    ${ds.document_count || 0} 篇文档 · 
-    ${ds.indexing_technique === 'high_quality' ? '高质量索引' : '经济索引'}
-  `;
-
-  // 重置结果
-  dom.resultsList.innerHTML = '';
-  dom.resultsHeader.style.display = 'none';
-  dom.pagination.style.display = 'none';
-  dom.emptyState.style.display = 'flex';
-  dom.searchInput.value = '';
-  dom.searchInput.placeholder = `在「${ds.name}」中搜索论文...`;
-
-  // 更新热门搜索标签
-  renderSuggestions(ds);
-}
-
-function renderSuggestions(ds) {
-  const suggestions = [
-    '深度学习', '自然语言处理', '计算机视觉',
-    '大语言模型', '知识图谱', '强化学习',
-    '迁移学习', '图神经网络'
+// ========== Suggestions ==========
+function renderSuggestions() {
+  const tags = [
+    '深度学习', '大语言模型', '计算机视觉',
+    '自然语言处理', '知识图谱', '强化学习',
+    '图神经网络', 'Transformer', '扩散模型'
   ];
-
-  dom.searchSuggestions.innerHTML = '<span class="suggestion-label">热门搜索：</span>';
-  suggestions.forEach(tag => {
-    const span = document.createElement('span');
-    span.className = 'suggestion-tag';
-    span.textContent = tag;
-    span.addEventListener('click', () => {
-      dom.searchInput.value = tag;
-      performSearch();
-    });
-    dom.searchSuggestions.appendChild(span);
+  D.searchSuggestions.innerHTML = '<span class="tags-label">热门：</span>';
+  tags.forEach(t => {
+    const sp = document.createElement('span');
+    sp.className = 'tag';
+    sp.textContent = t;
+    sp.addEventListener('click', () => { D.searchInput.value = t; performSearch(1); });
+    D.searchSuggestions.appendChild(sp);
   });
 }
 
-// ===== 搜索功能 =====
+// ========== Search ==========
 async function performSearch(page = 1) {
-  const query = dom.searchInput.value.trim();
-  if (!query) return;
+  const q = D.searchInput.value.trim();
+  if (!q) return;
+  if (!state.connected) { showStatus('请先连接 DeepSeek API', 'error'); openDrawer(); return; }
 
-  if (!state.activeDatasetId) {
-    showStatus('请先选择知识库', 'error');
-    return;
-  }
-
-  state.lastQuery = query;
+  state.lastQuery = q;
   state.currentPage = page;
   state.isLoading = true;
 
-  // 显示加载状态
-  dom.loadingOverlay.style.display = 'flex';
-  dom.resultsList.innerHTML = '';
-  dom.resultsHeader.style.display = 'none';
-  dom.pagination.style.display = 'none';
-  dom.emptyState.style.display = 'none';
+  D.emptyState.style.display = 'none';
+  D.noResults.style.display = 'none';
+  D.resultsList.innerHTML = '';
+  D.resultsToolbar.style.display = 'none';
+  D.pagination.style.display = 'none';
+  D.loadingOverlay.style.display = 'flex';
+  D.loadingText.textContent = 'DeepSeek 正在检索论文...';
 
   try {
-    const result = await retrieveSegments(state.activeDatasetId, query);
+    const domains = getUserDomains();
+    const systemPrompt = buildSystemPrompt();
+    const userMessage = `请帮我检索关于「${q}」的学术论文。优先考虑${domains.join('、')}领域。`;
 
-    let records = result.records || [];
+    const data = await callDeepSeek(systemPrompt, userMessage);
+    const papers = parseSearchResult(data);
 
-    // 获取文档信息来丰富结果
-    if (records.length > 0) {
-      try {
-        const docResult = await fetchDocuments(state.activeDatasetId, 1, 100);
-        state.documents = docResult.data || [];
-
-        // 将文档信息合并到检索结果
-        records = records.map(record => {
-          const doc = state.documents.find(d => d.id === record.segment?.document_id);
-          return {
-            ...record,
-            document: doc || null
-          };
-        });
-      } catch (e) {
-        console.warn('获取文档列表失败:', e);
-      }
-    }
-
-    state.searchResults = records;
-    state.totalResults = records.length;
-
-    // 排序
+    state.searchResults = papers;
+    state.totalResults = papers.length;
     sortResults();
 
-    // 渲染
-    renderResults();
-    renderPagination();
+    D.loadingOverlay.style.display = 'none';
+    D.resultsToolbar.style.display = 'flex';
+    D.resultsStats.innerHTML = `找到 <strong>${state.totalResults}</strong> 篇论文 · "<strong>${esc(q)}</strong>" · 模型: ${state.model}`;
 
-    dom.loadingOverlay.style.display = 'none';
-    dom.resultsHeader.style.display = 'flex';
-    dom.resultsCount.innerHTML = `找到 <strong>${state.totalResults}</strong> 条结果，关键词："<strong>${escapeHtml(query)}</strong>"`;
-
-    if (state.totalResults === 0) {
-      showNoResults();
+    if (papers.length === 0) {
+      D.noResults.style.display = 'block';
+      D.resultsList.innerHTML = '';
+      D.resultsToolbar.style.display = 'flex';
+    } else {
+      renderResults();
+      renderPagination();
     }
   } catch (err) {
-    dom.loadingOverlay.style.display = 'none';
-    dom.resultsList.innerHTML = `
-      <div class="no-results">
-        <div class="icon">⚠️</div>
-        <h3>检索失败</h3>
-        <p>${escapeHtml(err.message)}</p>
-      </div>
-    `;
+    D.loadingOverlay.style.display = 'none';
+    D.resultsList.innerHTML = `<div class="empty"><h3>检索失败</h3><p>${esc(err.message)}</p></div>`;
   } finally {
     state.isLoading = false;
   }
 }
 
-function sortResults() {
-  const sortBy = dom.sortBy.value;
-  if (sortBy === 'score') {
-    state.searchResults.sort((a, b) => (b.score || 0) - (a.score || 0));
-  } else if (sortBy === 'position') {
-    state.searchResults.sort((a, b) => (a.segment?.position || 0) - (b.segment?.position || 0));
-  }
+function getUserDomains() {
+  const checks = D.domainCheckboxes.querySelectorAll('input:checked');
+  const map = { cs:'计算机科学', ai:'人工智能', math:'数学', physics:'物理学', bio:'生物学', econ:'经济学' };
+  return Array.from(checks).map(c => map[c.value]);
 }
 
-// ===== 结果渲染 =====
+D.btnSearch.addEventListener('click', () => performSearch(1));
+D.searchInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') performSearch(1); });
+
+D.btnClear.addEventListener('click', () => {
+  D.searchInput.value = '';
+  state.searchResults = [];
+  D.resultsList.innerHTML = '';
+  D.resultsToolbar.style.display = 'none';
+  D.pagination.style.display = 'none';
+  D.noResults.style.display = 'none';
+  D.emptyState.style.display = 'block';
+  D.resultsArea.style.display = 'block';
+});
+
+function sortResults() {
+  const by = D.sortBy.value;
+  if (by === 'year') {
+    state.searchResults.sort((a, b) => (b.year || 0) - (a.year || 0));
+  } else {
+    state.searchResults.sort((a, b) => (b.citations || 0) - (a.citations || 0));
+  }
+}
+D.sortBy.addEventListener('change', () => {
+  sortResults(); state.currentPage = 1; renderResults(); renderPagination();
+});
+
+// ========== Results rendering ==========
 function renderResults() {
   const start = (state.currentPage - 1) * state.pageSize;
   const end = start + state.pageSize;
-  const pageResults = state.searchResults.slice(start, end);
+  const page = state.searchResults.slice(start, end);
 
-  if (pageResults.length === 0) {
-    dom.resultsList.innerHTML = '';
-    return;
-  }
+  if (!page.length) { D.resultsList.innerHTML = ''; return; }
 
-  dom.resultsList.innerHTML = pageResults.map((result, idx) => {
-    const segment = result.segment || {};
-    const doc = result.document || {};
-    const score = result.score || 0;
-    const scoreClass = score >= 0.8 ? 'high' : score >= 0.5 ? 'medium' : 'low';
-    const globalIndex = start + idx + 1;
-
+  D.resultsList.innerHTML = page.map((p, i) => {
+    const gi = start + i;
+    const year = p.year || '—';
+    const cite = p.citations ?? '—';
     return `
-      <div class="result-card" data-index="${globalIndex - 1}" onclick="showDetail(${globalIndex - 1})">
-        <div class="card-header">
-          <div class="card-title">${escapeHtml(doc.name || '未知文档')}</div>
-          <div class="card-score ${scoreClass}">📊 ${(score * 100).toFixed(1)}%</div>
-        </div>
-        <div class="card-meta">
-          <span>📌 分段 #${segment.position || '-'}</span>
-          <span>🆔 ${segment.id ? segment.id.substring(0, 8) + '...' : '-'}</span>
-          ${doc.name ? `<span>📄 ${escapeHtml(doc.name)}</span>` : ''}
-        </div>
-        <div class="card-snippet">${escapeHtml(segment.content || '无内容')}</div>
-        <div class="card-footer">
-          <div class="card-doc">
-            📖 ${escapeHtml(doc.name || state.activeDataset?.name || '知识库文档')}
-          </div>
-          <button class="btn-detail" onclick="event.stopPropagation(); showDetail(${globalIndex - 1})">
-            查看详情 →
-          </button>
-        </div>
+    <article class="card" onclick="showDetail(${gi})">
+      <div class="card-head">
+        <h3 class="card-title">${esc(p.title || '未知标题')}</h3>
+        <span class="score-badge high">${year}</span>
       </div>
-    `;
+      ${p.title_cn ? `<p class="card-title-cn">${esc(p.title_cn)}</p>` : ''}
+      <div class="card-meta">
+        <span>👤 ${esc((p.authors || []).slice(0, 3).join(', ') || '—')}</span>
+        <span>📰 ${esc(p.journal || '—')}</span>
+      </div>
+      <p class="card-snippet">${esc(p.abstract || '暂无摘要')}</p>
+      <div class="card-foot">
+        <span class="doc-name">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+          ${year} 年 · 引用 ${cite}
+        </span>
+        <span class="card-link">
+          查看详情
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+        </span>
+      </div>
+    </article>`;
   }).join('');
 
-  dom.emptyState.style.display = 'none';
+  D.emptyState.style.display = 'none';
+  D.noResults.style.display = 'none';
 }
 
-function showNoResults() {
-  dom.resultsList.innerHTML = `
-    <div class="no-results">
-      <div class="icon">🔍</div>
-      <h3>未找到相关论文</h3>
-      <p>尝试使用不同的关键词，或检查检索设置中的分数阈值</p>
-    </div>
-  `;
-}
-
-// ===== 分页 =====
+// ========== Pagination ==========
 function renderPagination() {
-  const totalPages = Math.ceil(state.totalResults / state.pageSize);
+  const tp = Math.ceil(state.totalResults / state.pageSize);
+  if (tp <= 1) { D.pagination.style.display = 'none'; return; }
+  D.pagination.style.display = 'flex';
 
-  if (totalPages <= 1) {
-    dom.pagination.style.display = 'none';
-    return;
-  }
+  let h = '';
+  h += `<button ${state.currentPage === 1 ? 'disabled' : ''} data-page="${state.currentPage - 1}">‹</button>`;
 
-  dom.pagination.style.display = 'flex';
-  let html = '';
+  const mv = 5;
+  let sp = Math.max(1, state.currentPage - Math.floor(mv / 2));
+  let ep = Math.min(tp, sp + mv - 1);
+  if (ep - sp < mv - 1) sp = Math.max(1, ep - mv + 1);
 
-  html += `<button ${state.currentPage === 1 ? 'disabled' : ''} onclick="goToPage(${state.currentPage - 1})">‹ 上一页</button>`;
+  if (sp > 1) { h += `<button data-page="1">1</button>`; if (sp > 2) h += `<span class="dots">...</span>`; }
+  for (let i = sp; i <= ep; i++) h += `<button class="${i === state.currentPage ? 'current' : ''}" data-page="${i}">${i}</button>`;
+  if (ep < tp) { if (ep < tp - 1) h += `<span class="dots">...</span>`; h += `<button data-page="${tp}">${tp}</button>`; }
 
-  const maxVisible = 5;
-  let startPage = Math.max(1, state.currentPage - Math.floor(maxVisible / 2));
-  let endPage = Math.min(totalPages, startPage + maxVisible - 1);
+  h += `<button ${state.currentPage === tp ? 'disabled' : ''} data-page="${state.currentPage + 1}">›</button>`;
+  D.pagination.innerHTML = h;
 
-  if (endPage - startPage < maxVisible - 1) {
-    startPage = Math.max(1, endPage - maxVisible + 1);
-  }
-
-  if (startPage > 1) {
-    html += `<button onclick="goToPage(1)">1</button>`;
-    if (startPage > 2) html += `<span class="page-info">...</span>`;
-  }
-
-  for (let i = startPage; i <= endPage; i++) {
-    html += `<button class="${i === state.currentPage ? 'active' : ''}" onclick="goToPage(${i})">${i}</button>`;
-  }
-
-  if (endPage < totalPages) {
-    if (endPage < totalPages - 1) html += `<span class="page-info">...</span>`;
-    html += `<button onclick="goToPage(${totalPages})">${totalPages}</button>`;
-  }
-
-  html += `<button ${state.currentPage === totalPages ? 'disabled' : ''} onclick="goToPage(${state.currentPage + 1})">下一页 ›</button>`;
-  html += `<span class="page-info">共 ${totalPages} 页</span>`;
-
-  dom.pagination.innerHTML = html;
+  D.pagination.querySelectorAll('button[data-page]').forEach(btn => {
+    btn.addEventListener('click', () => goToPage(parseInt(btn.dataset.page)));
+  });
 }
 
-function goToPage(page) {
+function goToPage(p) {
   if (state.isLoading) return;
-  state.currentPage = page;
-  sortResults();
-  renderResults();
-  renderPagination();
-  dom.resultsList.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  state.currentPage = p;
+  sortResults(); renderResults(); renderPagination();
+  window.scrollTo({ top: D.resultsArea.offsetTop - 80, behavior: 'smooth' });
 }
 
-// ===== 论文详情弹窗 =====
-function showDetail(index) {
-  const result = state.searchResults[index];
-  if (!result) return;
+// ========== Modal detail ==========
+function showDetail(idx) {
+  const p = state.searchResults[idx];
+  if (!p) return;
 
-  const segment = result.segment || {};
-  const doc = result.document || {};
-  const score = result.score || 0;
-
-  dom.modalTitle.textContent = doc.name || '论文详情';
-  dom.modalBody.innerHTML = `
-    <div class="detail-section">
-      <div class="detail-label">内容摘要</div>
-      <div class="detail-content">${escapeHtml(segment.content || '无内容')}</div>
+  D.modalBadge.textContent = '论文详情';
+  D.modalTitle.textContent = p.title || '文档详情';
+  D.modalBody.innerHTML = `
+    <div class="detail-block">
+      <div class="dl">中文译名</div>
+      <div class="dv">${esc(p.title_cn || '暂无')}</div>
     </div>
-
-    ${segment.answer ? `
-    <div class="detail-section">
-      <div class="detail-label">问答答案</div>
-      <div class="detail-content">${escapeHtml(segment.answer)}</div>
+    <div class="detail-block">
+      <div class="dl">摘要</div>
+      <div class="dv content-block">${esc(p.abstract || '暂无摘要')}</div>
     </div>
-    ` : ''}
-
-    <div class="detail-section">
-      <div class="detail-label">元数据信息</div>
-      <div class="detail-meta-grid">
-        <div class="detail-meta-item">
-          <div class="label">文档名称</div>
-          <div class="value">${escapeHtml(doc.name || '-')}</div>
-        </div>
-        <div class="detail-meta-item">
-          <div class="label">分段 ID</div>
-          <div class="value" style="font-size:0.8rem;word-break:break-all;">${segment.id || '-'}</div>
-        </div>
-        <div class="detail-meta-item">
-          <div class="label">文档 ID</div>
-          <div class="value" style="font-size:0.8rem;word-break:break-all;">${segment.document_id || '-'}</div>
-        </div>
-        <div class="detail-meta-item">
-          <div class="label">分段位置</div>
-          <div class="value">#${segment.position || '-'}</div>
-        </div>
-        <div class="detail-meta-item">
-          <div class="label">相关性分数</div>
-          <div class="value">${(score * 100).toFixed(2)}%</div>
-        </div>
-        <div class="detail-meta-item">
-          <div class="label">知识库</div>
-          <div class="value">${escapeHtml(state.activeDataset?.name || '-')}</div>
-        </div>
+    <div class="detail-block">
+      <div class="dl">详细信息</div>
+      <div class="detail-grid">
+        <div class="dg-item"><div class="dg-label">作者</div><div class="dg-value">${esc((p.authors || []).join(', ') || '—')}</div></div>
+        <div class="dg-item"><div class="dg-label">发表年份</div><div class="dg-value">${p.year || '—'}</div></div>
+        <div class="dg-item"><div class="dg-label">期刊/会议</div><div class="dg-value">${esc(p.journal || '—')}</div></div>
+        <div class="dg-item"><div class="dg-label">DOI</div><div class="dg-value" style="font-family:monospace;font-size:.75rem">${esc(p.doi || '—')}</div></div>
+        <div class="dg-item"><div class="dg-label">引用次数</div><div class="dg-value">${p.citations ?? '—'}</div></div>
+        <div class="dg-item"><div class="dg-label">关键词</div><div class="dg-value">${esc((p.keywords || []).join(', ') || '—')}</div></div>
       </div>
     </div>
-
-    ${segment.sign_content ? `
-    <div class="detail-section">
-      <div class="detail-label">内容签名</div>
-      <div class="detail-value" style="font-family:monospace;font-size:0.8rem;word-break:break-all;">${escapeHtml(segment.sign_content)}</div>
-    </div>
-    ` : ''}
+    ${p.url ? `<div class="detail-block"><div class="dl">链接</div><div class="dv"><a href="${esc(p.url)}" target="_blank" rel="noopener" style="color:var(--c-accent)">${esc(p.url)}</a></div></div>` : ''}
   `;
 
-  dom.modalOverlay.style.display = 'flex';
+  D.modalOverlay.classList.add('open');
   document.body.style.overflow = 'hidden';
 }
 
 function closeModal() {
-  dom.modalOverlay.style.display = 'none';
+  D.modalOverlay.classList.remove('open');
   document.body.style.overflow = '';
 }
 
-// ===== 工具函数 =====
-function escapeHtml(str) {
-  if (!str) return '';
-  const div = document.createElement('div');
-  div.textContent = str;
-  return div.innerHTML;
-}
+D.btnCloseModal.addEventListener('click', closeModal);
+D.modalOverlay.addEventListener('click', (e) => { if (e.target === D.modalOverlay) closeModal(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && D.modalOverlay.classList.contains('open')) closeModal(); });
 
-function formatNumber(num) {
-  if (num >= 10000) return (num / 10000).toFixed(1) + '万';
-  if (num >= 1000) return (num / 1000).toFixed(1) + 'k';
-  return String(num);
-}
-
-// ===== 事件绑定 =====
-
-// 连接按钮
-dom.btnConnect.addEventListener('click', connectToDify);
-
-// API 配置回车键连接
-dom.apiKey.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') connectToDify();
+// ========== Settings controls ==========
+D.resultCount.addEventListener('input', () => {
+  state.resultCount = parseInt(D.resultCount.value);
+  D.resultCountValue.textContent = state.resultCount;
 });
 
-// 切换 API Key 可见性
-dom.toggleKey.addEventListener('click', () => {
-  const type = dom.apiKey.type === 'password' ? 'text' : 'password';
-  dom.apiKey.type = type;
-  dom.toggleKey.textContent = type === 'password' ? '👁️' : '🙈';
-});
-
-// 搜索
-dom.btnSearch.addEventListener('click', () => performSearch(1));
-dom.searchInput.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') performSearch(1);
-});
-
-// 清空搜索
-dom.btnClear.addEventListener('click', () => {
-  dom.searchInput.value = '';
-  dom.resultsList.innerHTML = '';
-  dom.resultsHeader.style.display = 'none';
-  dom.pagination.style.display = 'none';
-  dom.emptyState.style.display = 'flex';
-  state.searchResults = [];
-});
-
-// 排序
-dom.sortBy.addEventListener('change', () => {
-  sortResults();
-  renderResults();
-  renderPagination();
-});
-
-// 检索设置
-dom.topK.addEventListener('input', () => {
-  state.topK = parseInt(dom.topK.value);
-  dom.topKValue.textContent = state.topK;
-});
-
-dom.scoreThreshold.addEventListener('input', () => {
-  state.scoreThreshold = parseInt(dom.scoreThreshold.value);
-  dom.scoreThresholdValue.textContent = state.scoreThreshold;
-});
-
-dom.scoreThresholdEnabled.addEventListener('change', () => {
-  state.scoreThresholdEnabled = dom.scoreThresholdEnabled.checked;
-});
-
-// 模态框
-dom.btnCloseModal.addEventListener('click', closeModal);
-dom.modalOverlay.addEventListener('click', (e) => {
-  if (e.target === dom.modalOverlay) closeModal();
-});
-document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') closeModal();
-});
-
-// 侧边栏切换
-dom.btnToggleSidebar.addEventListener('click', () => {
-  dom.sidebar.classList.toggle('collapsed');
-  dom.mainContent.classList.toggle('expanded');
-
-  // 移动端处理
-  if (window.innerWidth <= 768) {
-    dom.sidebar.classList.toggle('mobile-open');
+D.modelSelect.addEventListener('change', () => {
+  state.model = D.modelSelect.value;
+  // 更换模型后需要重新测试连接
+  if (state.connected) {
+    state.connected = false;
+    D.btnSearch.disabled = true;
+    D.searchInput.disabled = true;
+    setConnectionStatus();
+    showStatus('模型已更改，请重新测试连接', 'loading');
   }
 });
 
-// 点击主内容区关闭移动端侧边栏
-dom.mainContent.addEventListener('click', () => {
-  if (window.innerWidth <= 768 && dom.sidebar.classList.contains('mobile-open')) {
-    dom.sidebar.classList.remove('mobile-open');
-  }
+D.toggleKey.addEventListener('click', () => {
+  const isPass = D.apiKey.type === 'password';
+  D.apiKey.type = isPass ? 'text' : 'password';
+  D.toggleKey.innerHTML = isPass
+    ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>'
+    : '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
 });
 
-// ===== 初始化 =====
-function init() {
-  // 从 localStorage 恢复配置
-  const savedBase = localStorage.getItem('dify_api_base');
-  const savedKey = localStorage.getItem('dify_api_key');
-
-  if (savedBase) dom.apiBase.value = savedBase;
-  if (savedKey) dom.apiKey.value = savedKey;
-
-  // 监听配置变更并保存
-  dom.apiBase.addEventListener('change', () => {
-    localStorage.setItem('dify_api_base', dom.apiBase.value.trim());
-  });
-  dom.apiKey.addEventListener('change', () => {
-    localStorage.setItem('dify_api_key', dom.apiKey.value.trim());
-  });
-
-  // 如果之前有配置，自动尝试连接
-  if (savedBase && savedKey) {
-    state.apiBase = savedBase;
-    state.apiKey = savedKey;
-    // 不自动连接，让用户手动点击
-  }
+// ========== Utils ==========
+function esc(s) {
+  if (!s) return '';
+  const d = document.createElement('div');
+  d.textContent = s;
+  return d.innerHTML;
 }
 
-init();
+// ========== Init ==========
+(function init() {
+  const sb = localStorage.getItem('deepseek_api_base');
+  const sk = localStorage.getItem('deepseek_api_key');
+  const sm = localStorage.getItem('deepseek_model');
+  if (sb) D.apiBase.value = sb;
+  if (sk) D.apiKey.value = sk;
+  if (sm) D.modelSelect.value = sm;
 
-console.log('📚 论文查询器已就绪');
-console.log('   API 端点: https://api.dify.ai/v1');
-console.log('   支持: 知识库检索 / 文档列表 / 语义搜索');
-console.log('   使用方法: 配置 API Key → 选择知识库 → 搜索论文');
+  D.apiBase.addEventListener('change', () => localStorage.setItem('deepseek_api_base', D.apiBase.value.trim()));
+  D.apiKey.addEventListener('change', () => localStorage.setItem('deepseek_api_key', D.apiKey.value.trim()));
+  D.modelSelect.addEventListener('change', () => localStorage.setItem('deepseek_model', D.modelSelect.value));
+
+  renderSuggestions();
+  D.resultsArea.style.display = 'block';
+  console.log('📄 PaperFinder — DeepSeek Edition ready');
+})();
